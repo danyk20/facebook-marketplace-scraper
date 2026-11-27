@@ -7,7 +7,11 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: Playwright supports only the Ubuntu
+    # versions it was released for, and ubuntu-latest moved to 26.04 in
+    # 2026-11 ("Playwright does not support chromium on ubuntu26.04-x64"
+    # with 1.60.0). Move it on together with a Playwright upgrade.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
