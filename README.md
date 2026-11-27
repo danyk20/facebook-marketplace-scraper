@@ -404,6 +404,13 @@ open it; the failed first try is saved the same way, and the log says where.
 As a library, these failures raise `fb_scraper.scraper.UIStepError`, whose
 `debug_dir` is the folder.
 
+Every page load is tried once more, after 5 seconds, if the connection
+breaks on the way (e.g. `net::ERR_NETWORK_CHANGED`) or it times out; a
+timeout saves what the page showed the same way. A listing page that still
+won't load is kept with its search-result fields only and a `detail_error`
+field, and the other listings are still visited; three such failures in a
+row stop the run.
+
 ## Notes
 
 - Be a reasonable citizen: don't remove the delay between detail-page visits

@@ -24,11 +24,93 @@ for exactly where.
 
 import logging
 import os
+import time
 from pathlib import Path
 
-from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
+from playwright.sync_api import BrowserContext, Page, Playwright, Response, sync_playwright
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+from . import diagnostics
 
 logger = logging.getLogger(__name__)
+
+# Chromium errors that say the connection broke on the way, not that
+# Facebook refused the page. ERR_NETWORK_CHANGED in particular is raised for
+# any change to the machine's network settings mid-load - including a DNS
+# server being re-announced, which some home routers' IPv6 setups make
+# happen every minute or two (seen in 2026-11: macOS logged "network
+# changed ... DNS!" ~30 times an hour, and runs failed with this error).
+_TRANSIENT_NET_ERRORS = (
+    "net::ERR_NETWORK_CHANGED",
+    "net::ERR_NETWORK_IO_SUSPENDED",
+    "net::ERR_INTERNET_DISCONNECTED",
+    "net::ERR_NAME_NOT_RESOLVED",
+    "net::ERR_ADDRESS_UNREACHABLE",
+    "net::ERR_CONNECTION_RESET",
+    "net::ERR_CONNECTION_CLOSED",
+    "net::ERR_CONNECTION_ABORTED",
+    "net::ERR_CONNECTION_FAILED",
+    "net::ERR_CONNECTION_TIMED_OUT",
+    "net::ERR_TIMED_OUT",
+    "net::ERR_EMPTY_RESPONSE",
+)
+
+# How long to wait before the one retry of a failed page load - long enough
+# for the network to settle again after a change.
+GOTO_RETRY_DELAY_S = 5.0
+
+
+def is_transient_load_error(exc: BaseException) -> bool:
+    """Is `exc` a page load that failed for a reason worth one more try: a
+    broken connection (_TRANSIENT_NET_ERRORS) or a timeout?"""
+    if isinstance(exc, PlaywrightTimeoutError):
+        return True
+    return isinstance(exc, PlaywrightError) and any(code in str(exc) for code in _TRANSIENT_NET_ERRORS)
+
+
+def goto(page: Page, url: str) -> Response | None:
+    """page.goto(url) until the DOM is loaded, tried a second time after
+    GOTO_RETRY_DELAY_S if the first try fails with a broken connection or a
+    timeout (see is_transient_load_error()); any other error is raised
+    straight away. A timeout saves what the page showed before retrying
+    (fb_scraper.diagnostics), since it can mean either a network problem or
+    Facebook holding back the page, and the snapshot tells them apart. If
+    the second try fails too, its error is raised with a snapshot attached
+    (diagnostics.debug_dir_of())."""
+    for attempt in (1, 2):
+        try:
+            return page.goto(url, wait_until="domcontentloaded")
+        except PlaywrightError as exc:
+            if not is_transient_load_error(exc):
+                raise
+            reason = str(exc).splitlines()[0]
+            if attempt == 2:
+                diagnostics.attach_debug_dir(exc, diagnostics.save_page_snapshot(page, "page load failed twice"))
+                raise
+            snapshot = None
+            if isinstance(exc, PlaywrightTimeoutError):
+                snapshot = diagnostics.save_page_snapshot(page, "page load timed out")
+            logger.warning(
+                "loading %s failed at %s (%s) - trying once more in %g s%s",
+                url,
+                time.strftime("%H:%M:%S"),
+                reason,
+                GOTO_RETRY_DELAY_S,
+                f"; what the page showed was saved to {snapshot}" if snapshot else "",
+            )
+            # After a broken connection Chromium goes on to load its own error
+            # page (chrome-error://); a retry started before that finishes is
+            # interrupted by it ("interrupted by another navigation").
+            # (A timeout leaves no error page behind, so there's nothing to
+            # wait for then.)
+            if not isinstance(exc, PlaywrightTimeoutError) and not page.url.startswith("chrome-error://"):
+                try:
+                    page.wait_for_event("framenavigated", timeout=2000)
+                except PlaywrightError:
+                    pass
+            time.sleep(GOTO_RETRY_DELAY_S)
+    raise AssertionError("unreachable")
 
 
 def _default_profile_dir() -> Path:
@@ -103,7 +185,7 @@ def is_logged_in(page: Page) -> bool:
     which Facebook's current logged-out layout doesn't always show in a
     detectable way (confirmed false-positiving "logged in" on a fresh,
     never-logged-in profile without this check)."""
-    page.goto("https://www.facebook.com/marketplace/", wait_until="domcontentloaded")
+    goto(page, "https://www.facebook.com/marketplace/")
     page.wait_for_timeout(2000)
     if "login" in page.url or "checkpoint" in page.url:
         return False
@@ -158,7 +240,7 @@ def login_with_credentials(page: Page, email: str, password: str, timeout_ms: in
     fully reliable (Facebook's logged-out layout doesn't always show a
     detectable "Log In" link), so callers should attempt login whenever they
     have credentials rather than trusting that heuristic to gate it."""
-    page.goto(LOGIN_URL, wait_until="domcontentloaded")
+    goto(page, LOGIN_URL)
     page.wait_for_timeout(1500)
     dismiss_overlays(page)
 

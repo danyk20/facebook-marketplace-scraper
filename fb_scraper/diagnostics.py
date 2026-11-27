@@ -44,6 +44,11 @@ _VISIBLE_DIALOGS_JS = """
     .map((s) => s.slice(0, 100))
 """
 
+# How long to try reading the page. Not page.content()/page.evaluate():
+# while a navigation is stuck (a page load that timed out) both wait for it
+# forever, with no timeout of their own - a locator's evaluate() gives up.
+_READ_TIMEOUT_MS = 5000
+
 # Exceptions carry their debug folder in this attribute, so the CLI can add
 # the run's log to the same folder - see attach_debug_dir().
 _ATTR = "fb_scraper_debug_dir"
@@ -71,8 +76,8 @@ def new_debug_dir(label: str) -> Path:
 def visible_dialogs(page: Page) -> list[str]:
     """A short description of each dialog currently shown on the page."""
     try:
-        return list(page.evaluate(_VISIBLE_DIALOGS_JS))
-    except Exception:  # page closed or navigating - nothing to describe
+        return list(page.locator("html").first.evaluate(_VISIBLE_DIALOGS_JS, timeout=_READ_TIMEOUT_MS))
+    except Exception:  # page closed or stuck navigating - nothing to describe
         return []
 
 
@@ -89,7 +94,8 @@ def save_page_snapshot(page: Page, label: str) -> Path | None:
     except Exception:
         logger.debug("couldn't save a screenshot", exc_info=True)
     try:
-        (directory / "page.html").write_text(page.content(), encoding="utf-8")
+        html = page.locator("html").first.evaluate("(e) => e.outerHTML", timeout=_READ_TIMEOUT_MS)
+        (directory / "page.html").write_text(html, encoding="utf-8")
     except Exception:
         logger.debug("couldn't save the page's HTML", exc_info=True)
     try:

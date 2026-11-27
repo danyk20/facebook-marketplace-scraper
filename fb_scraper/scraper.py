@@ -120,7 +120,7 @@ from playwright.sync_api import BrowserContext, Locator, Page, Response
 from playwright.sync_api import Error as PlaywrightError
 
 from . import config, diagnostics
-from .browser import dismiss_overlays
+from .browser import dismiss_overlays, goto
 
 logger = logging.getLogger(__name__)
 
@@ -579,7 +579,7 @@ def search_listings(
 
     page.on("response", on_response)
     try:
-        response = page.goto(url, wait_until="domcontentloaded")
+        response = goto(page, url)
         page.wait_for_timeout(PAGE_SETTLE_MS)
         _raise_if_blocked(page, "the search results")
         _raise_if_location_not_recognized(page, location or config.anchor_for(country)["slug"])
@@ -679,7 +679,7 @@ def _open_location_dialog(page: Page, url: str, ready: str) -> Locator:
                 snapshot,
             )
             page.keyboard.press("Escape")
-            page.goto(url, wait_until="domcontentloaded")
+            goto(page, url)
             page.wait_for_timeout(PAGE_SETTLE_MS)
             _raise_if_blocked(page, "the search page")
             dismiss_overlays(page)
@@ -708,7 +708,7 @@ def set_account_search_radius(
     _open_location_dialog()."""
     radius_km = supported_radius_km(radius_km)
     url = build_search_url(query, country, location=location)
-    page.goto(url, wait_until="domcontentloaded")
+    goto(page, url)
     page.wait_for_timeout(PAGE_SETTLE_MS)
     _raise_if_blocked(page, "the search page")
     current = account_search_radius(page)
@@ -748,7 +748,7 @@ def set_account_search_radius(
         raise _ui_step_error(page, f"pick {radius_km} km and apply it in the location dialog", str(exc)) from exc
     page.wait_for_timeout(PAGE_SETTLE_MS)
 
-    page.goto(url, wait_until="domcontentloaded")
+    goto(page, url)
     page.wait_for_timeout(PAGE_SETTLE_MS)
     now = account_search_radius(page)
     if now != radius_km:
@@ -848,7 +848,7 @@ def lookup_city(page: Page, city: str, country: str = config.DEFAULT_COUNTRY) ->
         responses.append((_request_texts(response.request.post_data), suggestions))
 
     url = build_search_url("", country)
-    page.goto(url, wait_until="domcontentloaded")
+    goto(page, url)
     page.wait_for_timeout(PAGE_SETTLE_MS)
     _raise_if_blocked(page, "the location search")
     dismiss_overlays(page)
@@ -1691,7 +1691,7 @@ def fetch_detail(
     for the listing), `warnings` and `disagreements` - see _check_detail().
     Warnings are logged too; visit_all_listings() doesn't copy these three
     into its results."""
-    response = page.goto(listing_url(listing_id), wait_until="domcontentloaded")
+    response = goto(page, listing_url(listing_id))
     try:
         html = response.text() if response is not None else ""
     except Exception:  # body no longer available - the rendered page still is
@@ -1782,6 +1782,29 @@ def fetch_detail(
     return detail
 
 
+# visit_all_listings() stops after this many listing pages in a row fail to
+# load (see its docstring).
+MAX_CONSECUTIVE_DETAIL_FAILURES = 3
+
+# The detail fields visit_all_listings() adds, as they are for a listing
+# whose page didn't load.
+_EMPTY_DETAIL: dict[str, Any] = {
+    "condition": None,
+    "description": None,
+    "posted_at": None,
+    "images": [],
+    "category": None,
+    "is_rental": False,
+    "price_period": None,
+    "seller_name": None,
+    "seller_profile_url": None,
+    "seller_photo_url": None,
+    "seller_joined": None,
+    "seller_listing_count": None,
+    "seller_listing_urls": [],
+}
+
+
 def visit_all_listings(
     page: Page,
     listings: list[Listing],
@@ -1794,12 +1817,43 @@ def visit_all_listings(
     (they're already reliable - see search_listings()); a listing with no title
     (common - many listings just show a price, no headline) is backfilled
     from the detail page's <title>, same spirit as AutoScout24Scraper's
-    seller-object backfill in its own visit_all_listings()."""
+    seller-object backfill in its own visit_all_listings().
+
+    A listing whose page doesn't load (a browser/network error even after
+    goto()'s retry) is kept with its search-result fields only, the detail
+    fields set to None/[], and `detail_error` saying what went wrong; the
+    other listings are still visited. Only MAX_CONSECUTIVE_DETAIL_FAILURES
+    failures in a row stop the run, by raising the last one: that's a
+    connection that's down, or Facebook refusing pages, not one bad
+    listing. A redirect to login/consent always stops it straight away."""
     visited: list[Listing] = []
     total = len(listings)
-    page_only = with_warnings = with_disagreements = 0
+    page_only = with_warnings = with_disagreements = failed = consecutive_failures = 0
     for i, item in enumerate(listings, 1):
-        detail = fetch_detail(page, item["listing_id"], fetch_seller_listings=fetch_seller_listings)
+        try:
+            detail = fetch_detail(page, item["listing_id"], fetch_seller_listings=fetch_seller_listings)
+        except PlaywrightError as exc:
+            failed += 1
+            consecutive_failures += 1
+            if consecutive_failures >= MAX_CONSECUTIVE_DETAIL_FAILURES:
+                logger.error(
+                    "%d listing pages in a row failed to load - stopping; the connection or Facebook is refusing pages",
+                    consecutive_failures,
+                )
+                raise
+            reason = str(exc).splitlines()[0]
+            debug_dir = diagnostics.debug_dir_of(exc)
+            logger.warning(
+                "listing %s: couldn't load its page (%s) - keeping only its search-result fields%s",
+                item["listing_id"],
+                reason,
+                f"; what the page showed was saved to {debug_dir}" if debug_dir else "",
+            )
+            visited.append({**item, **_EMPTY_DETAIL, "detail_error": reason})
+            if i < total:
+                time.sleep(delay)
+            continue
+        consecutive_failures = 0
         page_only += detail.get("source") == "page"
         with_warnings += bool(detail.get("warnings"))
         with_disagreements += bool(detail.get("disagreements"))
@@ -1842,6 +1896,12 @@ def visit_all_listings(
         )
     if with_warnings:
         logger.warning("%d of %d listings had suspicious values - see the warnings above", with_warnings, total)
+    if failed:
+        logger.warning(
+            "%d of %d listing pages didn't load; those listings have search-result fields only (see detail_error)",
+            failed,
+            total,
+        )
     return visited
 
 

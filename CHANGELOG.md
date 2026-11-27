@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.6] - 2026-11-27
+
+### Fixed
+
+- A page load that failed on the way - `net::ERR_NETWORK_CHANGED` (raised
+  for any change to the machine's network settings, e.g. a router
+  re-announcing its IPv6 DNS server every minute or two), a reset or
+  dropped connection, or `Timeout 30000ms exceeded` - failed the whole
+  search. Every page load now tries once more after 5 seconds; a timeout
+  also saves what the page showed to `~/.fb_scraper/debug/`.
+- One listing page that still wouldn't load ended `visit_all_listings()`
+  (and the whole run). That listing is now kept with its search-result
+  fields only and a new `detail_error` field saying what went wrong, and
+  the other listings are still visited. Three failures in a row still stop
+  the run, as that means the connection is down or Facebook is refusing
+  pages.
+- Saving a failure snapshot (`~/.fb_scraper/debug/`) of a page whose load
+  had timed out hung forever, because reading the page's HTML waited for
+  the stuck load. Reading the page now gives up after 5 seconds.
+
 ## [0.4.5] - 2026-11-04
 
 ### Fixed
