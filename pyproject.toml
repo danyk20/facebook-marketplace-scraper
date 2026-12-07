@@ -38,6 +38,7 @@ facebook-marketplace-scraper = "fb_scraper.cli:run_cli"
 dev = [
     "pytest~=9.1",
     "pytest-cov~=7.1",
+    "pytest-xdist~=3.8",
     "ruff~=0.15",
     "mypy~=1.19",
     "build~=1.2",
@@ -54,7 +55,12 @@ packages = ["fb_scraper"]
 markers = [
     "e2e: end-to-end tests that make real calls against facebook.com",
 ]
-addopts = "-m 'not e2e' --cov=fb_scraper --cov-report=term-missing --cov-fail-under=90"
+# -n auto: one test process per CPU (pytest-xdist). The tests mostly wait on
+# a browser, so they run several times faster side by side. --dist loadgroup
+# keeps every e2e test on one process, one after another (see conftest's
+# pytest_collection_modifyitems) - they log in to the real facebook.com.
+# Pass -n 0 to run everything in a single process, e.g. to debug a test.
+addopts = "-m 'not e2e' -n auto --dist loadgroup --cov=fb_scraper --cov-report=term-missing --cov-fail-under=90"
 testpaths = ["tests"]
 pythonpath = ["."]
 

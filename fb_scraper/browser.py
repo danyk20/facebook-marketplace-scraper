@@ -69,6 +69,9 @@ GOTO_RETRY_DELAY_S = 5.0
 LOGGED_IN_CHECK_SETTLE_MS = 2000
 LOGIN_FORM_SETTLE_MS = 1500
 LOGIN_STEP_SETTLE_MS = 2000
+# The pause after dismissing the cookie banner or the login nag - see
+# dismiss_overlays().
+OVERLAY_DISMISS_SETTLE_MS = 300
 
 
 def is_transient_load_error(exc: BaseException) -> bool:
@@ -189,7 +192,7 @@ def dismiss_overlays(page: Page) -> None:
             btn = page.get_by_text(label, exact=False).first
             if btn.is_visible(timeout=800):
                 btn.click(timeout=800)
-                page.wait_for_timeout(300)
+                page.wait_for_timeout(OVERLAY_DISMISS_SETTLE_MS)
         except Exception:
             pass
     for label in ["Schließen", "Close"]:
@@ -197,7 +200,7 @@ def dismiss_overlays(page: Page) -> None:
             btn = page.locator(f'div[aria-label="{label}"]').first
             if btn.is_visible(timeout=800):
                 btn.click(timeout=800)
-                page.wait_for_timeout(300)
+                page.wait_for_timeout(OVERLAY_DISMISS_SETTLE_MS)
         except Exception:
             pass
 

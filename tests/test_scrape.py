@@ -241,7 +241,7 @@ def test_scrape_numeric_city_is_used_as_is(mock_context_factory, monkeypatch):
 
 
 def test_scrape_radius_dialog_failure_warns_with_snapshot_and_still_searches(mock_context_factory, monkeypatch, caplog):
-    monkeypatch.setattr(scraper, "_UI_TIMEOUT_MS", 1500)
+    monkeypatch.setattr(scraper, "_UI_TIMEOUT_MS", 1000)
     account = FakeRadiusAccount(radius_km=250, dialog_broken_loads=99)
     context = mock_context_factory(search_html=account)
     with caplog.at_level(logging.WARNING, logger="fb_scraper"):

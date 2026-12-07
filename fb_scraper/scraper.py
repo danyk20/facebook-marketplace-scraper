@@ -192,6 +192,9 @@ SELLER_DIALOG_ITEMS_TIMEOUT_MS = 4000
 SELLER_DIALOG_SCROLL_PAUSE_MS = 600
 # The pause between typed characters in the location field - see lookup_city().
 TYPING_DELAY_MS = 60
+# The pause after clicking "See more" on a listing, or closing the seller's
+# dialog, before going on.
+CLICK_SETTLE_MS = 300
 
 # A search returning at least this many listings may have been cut off by
 # Facebook, so it's split into price ranges - see search_all_listings().
@@ -1616,7 +1619,7 @@ def _fetch_seller_listing_ids(page: Page, seller_name: str | None, max_scrolls: 
     finally:
         try:
             page.keyboard.press("Escape")
-            page.wait_for_timeout(300)
+            page.wait_for_timeout(CLICK_SETTLE_MS)
         except Exception:
             pass
     return ids
@@ -1731,7 +1734,7 @@ def fetch_detail(
             more = page.get_by_text(label, exact=True).first
             if more.is_visible(timeout=1000):
                 more.click(timeout=1000)
-                page.wait_for_timeout(300)
+                page.wait_for_timeout(CLICK_SETTLE_MS)
                 break
         except Exception:
             pass
