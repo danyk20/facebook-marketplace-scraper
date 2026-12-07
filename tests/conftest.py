@@ -327,14 +327,25 @@ def debug_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def fast_scrolling(request, monkeypatch):
+def fast_timing(request, monkeypatch):
     """Unit tests' fake pages load instantly and never load more results,
     so don't spend real-site waits on them: scroll_to_load() always runs
-    until its idle limit, and every search page load waits PAGE_SETTLE_MS.
-    e2e tests keep the real timing."""
+    until its idle limit, every search page load waits PAGE_SETTLE_MS and
+    every listing page DETAIL_SETTLE_MS, a seller dialog without listings
+    waits out SELLER_DIALOG_ITEMS_TIMEOUT_MS, a city is typed one
+    character per TYPING_DELAY_MS, and the login check and each login step
+    wait for the page to settle (browser.*_SETTLE_MS). e2e tests keep the
+    real timing."""
     if request.node.get_closest_marker("e2e") is None:
+        monkeypatch.setattr(fb_browser, "LOGGED_IN_CHECK_SETTLE_MS", 100)
+        monkeypatch.setattr(fb_browser, "LOGIN_FORM_SETTLE_MS", 100)
+        monkeypatch.setattr(fb_browser, "LOGIN_STEP_SETTLE_MS", 100)
         monkeypatch.setattr(scraper, "SCROLL_PAUSE_MS", 10)
-        monkeypatch.setattr(scraper, "PAGE_SETTLE_MS", 300)
+        monkeypatch.setattr(scraper, "PAGE_SETTLE_MS", 100)
+        monkeypatch.setattr(scraper, "DETAIL_SETTLE_MS", 100)
+        monkeypatch.setattr(scraper, "SELLER_DIALOG_ITEMS_TIMEOUT_MS", 500)
+        monkeypatch.setattr(scraper, "SELLER_DIALOG_SCROLL_PAUSE_MS", 50)
+        monkeypatch.setattr(scraper, "TYPING_DELAY_MS", 5)
 
 
 @pytest.fixture(scope="session")

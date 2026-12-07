@@ -44,9 +44,10 @@ _VISIBLE_DIALOGS_JS = """
     .map((s) => s.slice(0, 100))
 """
 
-# How long to try reading the page. Not page.content()/page.evaluate():
-# while a navigation is stuck (a page load that timed out) both wait for it
-# forever, with no timeout of their own - a locator's evaluate() gives up.
+# How long to try reading the page, or taking its screenshot. Not
+# page.content()/page.evaluate(): while a navigation is stuck (a page load
+# that timed out) both wait for it forever, with no timeout of their own -
+# a locator's evaluate() gives up.
 _READ_TIMEOUT_MS = 5000
 
 # Exceptions carry their debug folder in this attribute, so the CLI can add
@@ -95,7 +96,7 @@ def save_page_snapshot(page: Page, label: str) -> Path | None:
         logger.debug("couldn't create a debug folder under %s", DEBUG_DIR, exc_info=True)
         return None
     try:
-        page.screenshot(path=str(directory / "page.png"), timeout=5000)
+        page.screenshot(path=str(directory / "page.png"), timeout=_READ_TIMEOUT_MS)
     except Exception:
         logger.debug("couldn't save a screenshot", exc_info=True)
     try:

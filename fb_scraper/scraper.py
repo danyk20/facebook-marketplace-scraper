@@ -182,6 +182,16 @@ SCROLL_PAUSE_MS = 1500
 # How long to let a freshly loaded search page settle before reading it.
 PAGE_SETTLE_MS = 2500
 SCROLL_IDLE_LIMIT = 5
+# How long to let a freshly loaded listing page settle before reading it -
+# see fetch_detail().
+DETAIL_SETTLE_MS = 1500
+# The seller's "<name>'s listings" dialog: how long to wait for its first
+# listing to show up, and the pause after each scroll inside it - see
+# _fetch_seller_listing_ids().
+SELLER_DIALOG_ITEMS_TIMEOUT_MS = 4000
+SELLER_DIALOG_SCROLL_PAUSE_MS = 600
+# The pause between typed characters in the location field - see lookup_city().
+TYPING_DELAY_MS = 60
 
 # A search returning at least this many listings may have been cut off by
 # Facebook, so it's split into price ranges - see search_all_listings().
@@ -863,7 +873,7 @@ def lookup_city(page: Page, city: str, country: str = config.DEFAULT_COUNTRY) ->
         try:
             field.click(timeout=_UI_TIMEOUT_MS)
             field.fill("")
-            field.press_sequentially(city, delay=60)
+            field.press_sequentially(city, delay=TYPING_DELAY_MS)
         except PlaywrightError as exc:
             raise _ui_step_error(page, f"type {city!r} into the location dialog", str(exc)) from exc
         # wait for the suggestions for the complete text, not a partial one
@@ -1571,7 +1581,9 @@ def _fetch_seller_listing_ids(page: Page, seller_name: str | None, max_scrolls: 
             # blind sleep. Not fatal if this never appears (e.g. a seller
             # who genuinely has none right now) - the scroll loop below
             # would just find nothing either way.
-            page.wait_for_selector('div[role="dialog"] a[href*="/marketplace/item/"]', timeout=4000)
+            page.wait_for_selector(
+                'div[role="dialog"] a[href*="/marketplace/item/"]', timeout=SELLER_DIALOG_ITEMS_TIMEOUT_MS
+            )
         except Exception:
             pass
     except Exception:
@@ -1596,7 +1608,7 @@ def _fetch_seller_listing_ids(page: Page, seller_name: str | None, max_scrolls: 
                     seen.add(m.group(1))
                     ids.append(m.group(1))
             page.mouse.wheel(0, 3000)
-            page.wait_for_timeout(600)
+            page.wait_for_timeout(SELLER_DIALOG_SCROLL_PAUSE_MS)
             if len(ids) == before:
                 break
     except Exception:
@@ -1710,7 +1722,7 @@ def fetch_detail(
         html = response.text() if response is not None else ""
     except Exception:  # body no longer available - the rendered page still is
         html = ""
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(DETAIL_SETTLE_MS)
     _raise_if_blocked(page, f"listing {listing_id}")
     from_json = _extract_detail_json(html, listing_id)
     dismiss_overlays(page)
