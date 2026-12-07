@@ -1,10 +1,19 @@
 import importlib
+import threading
 from pathlib import Path
 
 import pytest
 
 from fb_scraper import browser as browser_mod
-from fb_scraper.browser import FacebookSession, LoginFailedError, is_logged_in, login_with_credentials
+from fb_scraper.browser import (
+    BLOCKED_RESOURCE_TYPES,
+    FacebookSession,
+    LoginFailedError,
+    _block_heavy_resources,
+    detail_worker_context,
+    is_logged_in,
+    login_with_credentials,
+)
 
 
 def _route_marketplace_root(context, html):
@@ -403,3 +412,66 @@ def test_profile_dir_honors_env_var_override(monkeypatch, tmp_path):
     finally:
         monkeypatch.delenv("FB_SCRAPER_PROFILE_DIR", raising=False)
         importlib.reload(browser_mod)
+
+
+class _FakeRoute:
+    """Just enough of Playwright's Route for _block_heavy_resources()."""
+
+    def __init__(self, resource_type):
+        self.request = type("Request", (), {"resource_type": resource_type})()
+        self.outcome = None
+
+    def abort(self):
+        self.outcome = "aborted"
+
+    def fallback(self):
+        self.outcome = "fallback"
+
+
+@pytest.mark.parametrize("resource_type", sorted(BLOCKED_RESOURCE_TYPES))
+def test_block_heavy_resources_aborts_images_media_and_fonts(resource_type):
+    route = _FakeRoute(resource_type)
+    _block_heavy_resources(route)
+    assert route.outcome == "aborted"
+
+
+@pytest.mark.parametrize("resource_type", ["document", "script", "stylesheet", "xhr", "fetch"])
+def test_block_heavy_resources_lets_everything_else_through(resource_type):
+    route = _FakeRoute(resource_type)
+    _block_heavy_resources(route)
+    assert route.outcome == "fallback"
+
+
+def test_detail_worker_context_starts_logged_in_from_the_storage_state():
+    """A real headless Chromium, started in its own thread the way a detail
+    worker starts it, with the session cookie from the storage state."""
+    state = {
+        "cookies": [
+            {
+                "name": "c_user",
+                "value": "100012345",
+                "domain": ".facebook.com",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": False,
+                "secure": True,
+                "sameSite": "Lax",
+            }
+        ],
+        "origins": [],
+    }
+    result = {}
+
+    def worker():
+        try:
+            with detail_worker_context(state) as context:
+                result["cookies"] = context.cookies()
+        except BaseException as exc:  # reported on the main thread below
+            result["error"] = exc
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    if "error" in result:
+        raise result["error"]
+    assert {c["name"]: c["value"] for c in result["cookies"]}["c_user"] == "100012345"

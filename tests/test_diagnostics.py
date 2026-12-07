@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from fb_scraper import diagnostics
 
 
@@ -50,3 +52,22 @@ def test_attach_and_read_debug_dir(tmp_path):
     assert diagnostics.debug_dir_of(exc) == tmp_path
     diagnostics.attach_debug_dir(exc, None)
     assert diagnostics.debug_dir_of(exc) == tmp_path
+
+
+def test_new_debug_dir_survives_another_worker_taking_the_name(debug_dir, monkeypatch):
+    """Two detail workers failing in the same second: the other one gets
+    to create the folder first, and mkdir()'s FileExistsError moves this
+    one on to the next name instead of clashing."""
+    real_mkdir = Path.mkdir
+    raced = []
+
+    def racing_mkdir(self, *args, **kwargs):
+        if self.parent == debug_dir and not raced:
+            raced.append(self)
+            real_mkdir(self)  # the other worker wins the race
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", racing_mkdir)
+    path = diagnostics.new_debug_dir("same time")
+    assert len(raced) == 1 and path != raced[0]
+    assert path.name.endswith("_same-time-2") and path.is_dir() and raced[0].is_dir()

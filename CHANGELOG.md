@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- The detail phase (visiting each listing's own page) runs in parallel:
+  `scrape()` takes `detail_workers` (default: one per CPU thread of the
+  machine) and the CLI a `--workers` flag, with `1` giving the previous one-by-one behaviour. Each worker is
+  its own headless browser logged in with a copy of the session, and doesn't
+  download images, video or fonts. Results keep the same order and fields.
+- A seller's "other listings" dialog is read once per run and reused for
+  that seller's other listings, instead of being opened for each listing.
+
 ## [0.4.6] - 2026-11-27
 
 ### Fixed

@@ -39,6 +39,7 @@ from fb_scraper import __version__, config, diagnostics
 from fb_scraper.browser import LoginFailedError
 from fb_scraper.scraper import (
     ALLOWED_RADII_KM,
+    DEFAULT_DETAIL_WORKERS,
     SPLIT_THRESHOLD,
     LocationNotRecognizedError,
     LoginRequiredError,
@@ -146,6 +147,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--headed", action="store_true", help="Show the browser. Useful for the first run to log in - see README."
     )
     parser.add_argument("--delay", type=float, default=0.4, help="Delay in seconds between detail-page visits.")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_DETAIL_WORKERS,
+        help="Listing pages visited in parallel during the detail phase (default: one per CPU thread, "
+        f"{DEFAULT_DETAIL_WORKERS} here); each one is its own browser, so more uses more memory. 1 = one by one.",
+    )
     parser.add_argument("--price-from", type=int, default=None, help="Minimum price, inclusive.")
     parser.add_argument("--price-to", type=int, default=None, help="Maximum price, inclusive.")
     parser.add_argument(
@@ -245,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
         delay=args.delay,
         split_threshold=None if args.no_price_split else SPLIT_THRESHOLD,
         fetch_seller_listings=not args.no_seller_listings,
+        detail_workers=args.workers,
         verbose=True,
         headless=not args.headed,
         email=email,

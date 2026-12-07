@@ -14,11 +14,13 @@ real site.
 
 import json
 import re
+from contextlib import contextmanager
 from urllib.parse import parse_qs
 
 import pytest
 from playwright.sync_api import sync_playwright
 
+from fb_scraper import browser as fb_browser
 from fb_scraper import diagnostics, scraper
 
 ITEM_ID_RE = re.compile(r"/marketplace/item/(\d+)")
@@ -343,6 +345,73 @@ def browser():
         b.close()
 
 
+def _make_handler(
+    search_html=None,
+    detail_html_map=None,
+    unmatched="abort",
+    login_wall=False,
+    consent_wall=False,
+    graphql_bodies=None,
+):
+    """The route handler behind mock_context_factory (and the worker contexts
+    of mock_worker_context_factory) - see mock_context_factory's docstring."""
+    detail_html_map = detail_html_map or {}
+    pending_graphql = [] if callable(graphql_bodies) else list(graphql_bodies or [])
+
+    def handler(route):
+        url = route.request.url
+        if login_wall and ("/login/" in url or ("/marketplace/" in url and "next" not in url)):
+            if "/login/" in url:
+                route.fulfill(
+                    status=200, content_type="text/html; charset=utf-8", body="<html><body>login page</body></html>"
+                )
+            else:
+                route.fulfill(
+                    status=200,
+                    content_type="text/html; charset=utf-8",
+                    body=_client_redirect_html("https://www.facebook.com/login/?next=x"),
+                )
+            return
+        if consent_wall and ("/privacy/consent/" in url or ("/marketplace/" in url and "flow=" not in url)):
+            if "/privacy/consent/" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="text/html; charset=utf-8",
+                    body="<html><body>consent page</body></html>",
+                )
+            else:
+                route.fulfill(
+                    status=200,
+                    content_type="text/html; charset=utf-8",
+                    body=_client_redirect_html("https://www.facebook.com/privacy/consent/?flow=fb_dma_marketplace"),
+                )
+            return
+        if "/api/graphql" in url:
+            if callable(graphql_bodies):
+                body = graphql_bodies(route.request)
+            else:
+                body = pending_graphql.pop(0) if pending_graphql else "{}"
+            route.fulfill(status=200, content_type="text/html; charset=utf-8", body=body)
+            return
+        item_match = ITEM_ID_RE.search(url)
+        if item_match and "/search" not in url:
+            listing_id = item_match.group(1)
+            html = detail_html_map.get(listing_id) or default_detail_html(listing_id)
+            route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
+        elif "/marketplace/" in url and "/search" in url:
+            route.fulfill(
+                status=200,
+                content_type="text/html; charset=utf-8",
+                body=(search_html(url) if callable(search_html) else search_html) or DEFAULT_SEARCH_HTML,
+            )
+        elif unmatched == "abort":
+            route.abort()
+        else:
+            route.fulfill(status=200, content_type="text/html; charset=utf-8", body="<html></html>")
+
+    return handler
+
+
 @pytest.fixture
 def mock_context_factory(browser):
     """Returns a factory: mock_context_factory(search_html=..., detail_html_map=...)
@@ -363,60 +432,14 @@ def mock_context_factory(browser):
         consent_wall=False,
         graphql_bodies=None,
     ):
-        detail_html_map = detail_html_map or {}
-        pending_graphql = [] if callable(graphql_bodies) else list(graphql_bodies or [])
-
-        def handler(route):
-            url = route.request.url
-            if login_wall and ("/login/" in url or ("/marketplace/" in url and "next" not in url)):
-                if "/login/" in url:
-                    route.fulfill(
-                        status=200, content_type="text/html; charset=utf-8", body="<html><body>login page</body></html>"
-                    )
-                else:
-                    route.fulfill(
-                        status=200,
-                        content_type="text/html; charset=utf-8",
-                        body=_client_redirect_html("https://www.facebook.com/login/?next=x"),
-                    )
-                return
-            if consent_wall and ("/privacy/consent/" in url or ("/marketplace/" in url and "flow=" not in url)):
-                if "/privacy/consent/" in url:
-                    route.fulfill(
-                        status=200,
-                        content_type="text/html; charset=utf-8",
-                        body="<html><body>consent page</body></html>",
-                    )
-                else:
-                    route.fulfill(
-                        status=200,
-                        content_type="text/html; charset=utf-8",
-                        body=_client_redirect_html("https://www.facebook.com/privacy/consent/?flow=fb_dma_marketplace"),
-                    )
-                return
-            if "/api/graphql" in url:
-                if callable(graphql_bodies):
-                    body = graphql_bodies(route.request)
-                else:
-                    body = pending_graphql.pop(0) if pending_graphql else "{}"
-                route.fulfill(status=200, content_type="text/html; charset=utf-8", body=body)
-                return
-            item_match = ITEM_ID_RE.search(url)
-            if item_match and "/search" not in url:
-                listing_id = item_match.group(1)
-                html = detail_html_map.get(listing_id) or default_detail_html(listing_id)
-                route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
-            elif "/marketplace/" in url and "/search" in url:
-                route.fulfill(
-                    status=200,
-                    content_type="text/html; charset=utf-8",
-                    body=(search_html(url) if callable(search_html) else search_html) or DEFAULT_SEARCH_HTML,
-                )
-            elif unmatched == "abort":
-                route.abort()
-            else:
-                route.fulfill(status=200, content_type="text/html; charset=utf-8", body="<html></html>")
-
+        handler = _make_handler(
+            search_html=search_html,
+            detail_html_map=detail_html_map,
+            unmatched=unmatched,
+            login_wall=login_wall,
+            consent_wall=consent_wall,
+            graphql_bodies=graphql_bodies,
+        )
         context = browser.new_context()
         context.route("**/*", handler)
         contexts.append(context)
@@ -425,6 +448,54 @@ def mock_context_factory(browser):
     yield _make
     for c in contexts:
         c.close()
+
+
+@pytest.fixture
+def mock_worker_context_factory():
+    """Returns a factory: mock_worker_context_factory(**kwargs) -> a
+    worker_context for visit_all_listings() / scrape(), taking the same
+    kwargs as mock_context_factory. Each call of the returned function, made
+    inside a detail worker's thread, starts its own Playwright and headless
+    Chromium (as browser.detail_worker_context does), loads the storage state
+    it's given, routes every request through the same fake site, and closes
+    everything again on exit."""
+
+    def make(**kwargs):
+        handler = _make_handler(**kwargs)
+
+        @contextmanager
+        def worker_context(storage_state):
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(headless=True)
+                try:
+                    context = browser.new_context(storage_state=storage_state)
+                    try:
+                        context.route("**/*", handler)
+                        yield context
+                    finally:
+                        context.close()
+                finally:
+                    browser.close()
+
+        return worker_context
+
+    return make
+
+
+@pytest.fixture(autouse=True)
+def no_real_detail_workers(monkeypatch):
+    """scrape() visits details in parallel by default, and the default
+    workers open their own real Chromium (browser.detail_worker_context),
+    which would reach facebook.com. Unit tests have only the fake site, so
+    here the default worker factory fails at start instead: visit_all_listings()
+    then visits the listings itself on the test's page, exactly as it would
+    have without workers. Tests of the parallel path pass or patch their own
+    worker factory."""
+
+    def _no_real_workers(storage_state):
+        raise RuntimeError("detail workers are not started in unit tests")
+
+    monkeypatch.setattr(fb_browser, "detail_worker_context", _no_real_workers)
 
 
 @pytest.fixture

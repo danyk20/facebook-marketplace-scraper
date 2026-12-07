@@ -105,10 +105,14 @@ import copy
 import csv
 import json
 import logging
+import os
+import queue
 import random
 import re
+import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -116,10 +120,10 @@ from urllib.parse import parse_qs, urlencode
 
 from bs4 import BeautifulSoup
 from bs4.element import Tag
-from playwright.sync_api import BrowserContext, Locator, Page, Response
+from playwright.sync_api import BrowserContext, Locator, Page, Response, StorageState
 from playwright.sync_api import Error as PlaywrightError
 
-from . import config, diagnostics
+from . import browser, config, diagnostics
 from .browser import dismiss_overlays, goto
 
 logger = logging.getLogger(__name__)
@@ -1663,7 +1667,12 @@ def _check_detail(
 
 
 def fetch_detail(
-    page: Page, listing_id: str, verbose: bool = False, fetch_seller_listings: bool = True
+    page: Page,
+    listing_id: str,
+    verbose: bool = False,
+    fetch_seller_listings: bool = True,
+    *,
+    seller_cache: _SellerListingCache | None = None,
 ) -> dict[str, Any]:
     """Visit one listing's own page and extract everything the search tile
     doesn't have: condition, full description, relative post date, the
@@ -1686,6 +1695,11 @@ def fetch_detail(
     listings" dialog (see _fetch_seller_listing_ids) - the name/photo/joined
     fields are already on the page and stay populated either way; this only
     controls the slower, extra-navigation part.
+
+    `seller_cache` (visit_all_listings() passes one per run) remembers a
+    seller's listing ids, so a seller with several listings in the search
+    has the dialog opened once. Only non-empty results are remembered, so a
+    dialog that came up empty is tried again on the next listing, as before.
 
     Also returns `source` ("json", or "page" if the page had no JSON record
     for the listing), `warnings` and `disagreements` - see _check_detail().
@@ -1767,7 +1781,16 @@ def fetch_detail(
     detail["seller_profile_url"] = seller_profile_url(seller_id) if seller_id else None
     detail["seller_photo_url"] = from_json["seller_photo_url"] or seller["photoUrl"]
     detail["seller_joined"] = seller["joined"]
-    seller_listing_ids = _fetch_seller_listing_ids(page, detail["seller_name"]) if fetch_seller_listings else []
+    seller_listing_ids: list[str] = []
+    if fetch_seller_listings:
+        seller_key = seller_id or detail["seller_name"]
+        cached = seller_cache.get(seller_key) if seller_cache is not None and seller_key else None
+        if cached is not None:
+            seller_listing_ids = cached
+        else:
+            seller_listing_ids = _fetch_seller_listing_ids(page, detail["seller_name"])
+            if seller_cache is not None and seller_key and seller_listing_ids:
+                seller_cache.put(seller_key, seller_listing_ids)
     detail["seller_listing_count"] = len(seller_listing_ids) if seller_listing_ids else None
     detail["seller_listing_urls"] = [listing_url(sid) for sid in seller_listing_ids]
 
@@ -1785,6 +1808,19 @@ def fetch_detail(
 # visit_all_listings() stops after this many listing pages in a row fail to
 # load (see its docstring).
 MAX_CONSECUTIVE_DETAIL_FAILURES = 3
+
+
+def default_detail_workers() -> int:
+    """How many listing pages scrape() visits at once by default: one per
+    hardware thread this process may run on (os.process_cpu_count(), which
+    respects CPU affinity/container limits), or 1 if that's unknown. Each
+    worker is its own headless Chromium, about 200-300 MB, with its own
+    requests to Facebook - see scrape()'s detail_workers."""
+    return max(1, os.process_cpu_count() or 1)
+
+
+# default_detail_workers() for this machine, worked out once at import.
+DEFAULT_DETAIL_WORKERS = default_detail_workers()
 
 # The detail fields visit_all_listings() adds, as they are for a listing
 # whose page didn't load.
@@ -1805,80 +1841,94 @@ _EMPTY_DETAIL: dict[str, Any] = {
 }
 
 
-def visit_all_listings(
-    page: Page,
-    listings: list[Listing],
-    delay: float = 0.4,
-    verbose: bool = True,
-    fetch_seller_listings: bool = True,
-) -> list[Listing]:
-    """Visit each listing's own page one by one and merge in fetch_detail()'s
-    fields. Search-result title/price/location win over detail-page values
-    (they're already reliable - see search_listings()); a listing with no title
-    (common - many listings just show a price, no headline) is backfilled
-    from the detail page's <title>, same spirit as AutoScout24Scraper's
-    seller-object backfill in its own visit_all_listings().
+class _SellerListingCache:
+    """Seller listing ids read during one visit_all_listings() call, keyed by
+    seller id (or name). A seller with several listings in the search has
+    the same "other listings" dialog, which is then opened once rather than
+    once per listing. Locked, because the detail workers share it."""
 
-    A listing whose page doesn't load (a browser/network error even after
-    goto()'s retry) is kept with its search-result fields only, the detail
-    fields set to None/[], and `detail_error` saying what went wrong; the
-    other listings are still visited. Only MAX_CONSECUTIVE_DETAIL_FAILURES
-    failures in a row stop the run, by raising the last one: that's a
-    connection that's down, or Facebook refusing pages, not one bad
-    listing. A redirect to login/consent always stops it straight away."""
-    visited: list[Listing] = []
-    total = len(listings)
-    page_only = with_warnings = with_disagreements = failed = consecutive_failures = 0
-    for i, item in enumerate(listings, 1):
-        try:
-            detail = fetch_detail(page, item["listing_id"], fetch_seller_listings=fetch_seller_listings)
-        except PlaywrightError as exc:
-            failed += 1
-            consecutive_failures += 1
-            if consecutive_failures >= MAX_CONSECUTIVE_DETAIL_FAILURES:
-                logger.error(
-                    "%d listing pages in a row failed to load - stopping; the connection or Facebook is refusing pages",
-                    consecutive_failures,
-                )
-                raise
-            reason = str(exc).splitlines()[0]
-            debug_dir = diagnostics.debug_dir_of(exc)
-            logger.warning(
-                "listing %s: couldn't load its page (%s) - keeping only its search-result fields%s",
-                item["listing_id"],
-                reason,
-                f"; what the page showed was saved to {debug_dir}" if debug_dir else "",
-            )
-            visited.append({**item, **_EMPTY_DETAIL, "detail_error": reason})
-            if i < total:
-                time.sleep(delay)
-            continue
-        consecutive_failures = 0
-        page_only += detail.get("source") == "page"
-        with_warnings += bool(detail.get("warnings"))
-        with_disagreements += bool(detail.get("disagreements"))
-        merged = dict(item)
-        if not merged.get("title") and detail.get("title"):
-            merged["title"] = detail["title"]
-        merged["condition"] = detail.get("condition")
-        merged["description"] = detail.get("description")
-        merged["posted_at"] = detail.get("posted_at")
-        merged["images"] = detail.get("images") or []
-        merged["category"] = detail.get("category")
-        merged["is_rental"] = detail.get("is_rental", False)
-        merged["price_period"] = detail.get("price_period")
-        merged["seller_name"] = detail.get("seller_name")
-        merged["seller_profile_url"] = detail.get("seller_profile_url")
-        merged["seller_photo_url"] = detail.get("seller_photo_url")
-        merged["seller_joined"] = detail.get("seller_joined")
-        merged["seller_listing_count"] = detail.get("seller_listing_count")
-        merged["seller_listing_urls"] = detail.get("seller_listing_urls") or []
-        visited.append(merged)
-        if verbose and (i % 5 == 0 or i == total):
-            logger.info("  visited %d/%d listings (id=%s)", i, total, item["listing_id"])
-        if i < total:
-            time.sleep(delay)
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._ids: dict[str, list[str]] = {}
 
+    def get(self, key: str) -> list[str] | None:
+        with self._lock:
+            return self._ids.get(key)
+
+    def put(self, key: str, ids: list[str]) -> None:
+        with self._lock:
+            self._ids[key] = list(ids)
+
+
+@dataclass
+class _DetailTally:
+    """How many listings had each kind of detail problem - see
+    _log_detail_summary()."""
+
+    page_only: int = 0
+    with_warnings: int = 0
+    with_disagreements: int = 0
+    failed: int = 0
+
+    def add(self, detail: dict[str, Any]) -> None:
+        self.page_only += detail.get("source") == "page"
+        self.with_warnings += bool(detail.get("warnings"))
+        self.with_disagreements += bool(detail.get("disagreements"))
+
+
+def _merge_detail(item: Listing, detail: dict[str, Any]) -> Listing:
+    """The search-result listing with fetch_detail()'s fields merged in.
+    Search-result title/price/location win; the detail page only fills in a
+    missing title."""
+    merged = dict(item)
+    if not merged.get("title") and detail.get("title"):
+        merged["title"] = detail["title"]
+    merged["condition"] = detail.get("condition")
+    merged["description"] = detail.get("description")
+    merged["posted_at"] = detail.get("posted_at")
+    merged["images"] = detail.get("images") or []
+    merged["category"] = detail.get("category")
+    merged["is_rental"] = detail.get("is_rental", False)
+    merged["price_period"] = detail.get("price_period")
+    merged["seller_name"] = detail.get("seller_name")
+    merged["seller_profile_url"] = detail.get("seller_profile_url")
+    merged["seller_photo_url"] = detail.get("seller_photo_url")
+    merged["seller_joined"] = detail.get("seller_joined")
+    merged["seller_listing_count"] = detail.get("seller_listing_count")
+    merged["seller_listing_urls"] = detail.get("seller_listing_urls") or []
+    return merged
+
+
+def _failed_listing(item: Listing, reason: str) -> Listing:
+    """The search-result listing for one whose page didn't load: detail
+    fields empty, `detail_error` saying why."""
+    return {**item, **_EMPTY_DETAIL, "detail_error": reason}
+
+
+def _warn_failed_listing(listing_id: str, exc: PlaywrightError) -> str:
+    """Log that one listing's page didn't load (and where its snapshot went),
+    and return the reason for its `detail_error`."""
+    reason = str(exc).splitlines()[0]
+    debug_dir = diagnostics.debug_dir_of(exc)
+    logger.warning(
+        "listing %s: couldn't load its page (%s) - keeping only its search-result fields%s",
+        listing_id,
+        reason,
+        f"; what the page showed was saved to {debug_dir}" if debug_dir else "",
+    )
+    return reason
+
+
+def _log_detail_summary(
+    total: int,
+    page_only: int,
+    with_warnings: int,
+    with_disagreements: int,
+    failed: int,
+    verbose: bool,
+) -> None:
+    """The end-of-run summary of the detail phase - see the sanity-check
+    comment above fetch_detail()."""
     # See _check_detail(): one odd listing can be noise, many mean Facebook
     # changed its pages.
     if verbose and total:
@@ -1902,7 +1952,247 @@ def visit_all_listings(
             failed,
             total,
         )
-    return visited
+
+
+def _visit_one_by_one(
+    page: Page,
+    listings: list[Listing],
+    indexes: Iterable[int],
+    results: list[Listing | None],
+    *,
+    delay: float,
+    verbose: bool,
+    fetch_seller_listings: bool,
+    cache: _SellerListingCache,
+    tally: _DetailTally,
+) -> None:
+    """Visit the listings at `indexes` one after another on `page`, storing
+    each merged listing in `results` at its own index. This is the whole of
+    visit_all_listings() when it isn't parallel, and the fallback for the
+    listings the parallel workers couldn't visit."""
+    total = len(listings)
+    consecutive_failures = 0
+    for i in indexes:
+        item = listings[i]
+        try:
+            detail = fetch_detail(
+                page, item["listing_id"], fetch_seller_listings=fetch_seller_listings, seller_cache=cache
+            )
+        except PlaywrightError as exc:
+            tally.failed += 1
+            consecutive_failures += 1
+            if consecutive_failures >= MAX_CONSECUTIVE_DETAIL_FAILURES:
+                logger.error(
+                    "%d listing pages in a row failed to load - stopping; the connection or Facebook is refusing pages",
+                    consecutive_failures,
+                )
+                raise
+            results[i] = _failed_listing(item, _warn_failed_listing(item["listing_id"], exc))
+            if i < total - 1:
+                time.sleep(delay)
+            continue
+        consecutive_failures = 0
+        tally.add(detail)
+        results[i] = _merge_detail(item, detail)
+        if verbose and ((i + 1) % 5 == 0 or i + 1 == total):
+            logger.info("  visited %d/%d listings (id=%s)", i + 1, total, item["listing_id"])
+        if i < total - 1:
+            time.sleep(delay)
+
+
+def _visit_parallel(
+    page: Page,
+    listings: list[Listing],
+    *,
+    delay: float,
+    verbose: bool,
+    fetch_seller_listings: bool,
+    workers: int,
+    worker_context: Callable[[StorageState], AbstractContextManager[BrowserContext]],
+) -> list[Listing]:
+    """visit_all_listings() with `workers` threads, each driving its own
+    browser from `worker_context` (see browser.detail_worker_context). The
+    results keep the input order.
+
+    Playwright objects never cross threads: the session is copied out here,
+    on the calling thread, as a storage state, and each worker only uses the
+    context it opened itself. `page` is never touched from a worker.
+
+    If the workers can't use the login session (a login or consent redirect,
+    or a browser that won't start), the listings they didn't get to are done
+    one by one on `page` instead, with a warning. An account that really is
+    logged out therefore still raises LoginRequiredError, as it does
+    sequentially."""
+    total = len(listings)
+    state = page.context.storage_state()
+    results: list[Listing | None] = [None] * total
+    pending: queue.Queue[int] = queue.Queue()
+    for i in range(total):
+        pending.put(i)
+    cache = _SellerListingCache()
+    tally = _DetailTally()
+    lock = threading.Lock()  # guards everything below that the workers write
+    stop = threading.Event()
+    fatal: list[BaseException] = []  # the error that ends the run, if any
+    fallback_reasons: list[str] = []  # why the workers stepped aside, if they did
+    consecutive_failures = 0
+    completed = 0
+
+    def visit(worker_page: Page, i: int) -> None:
+        nonlocal consecutive_failures, completed
+        item = listings[i]
+        try:
+            detail = fetch_detail(
+                worker_page, item["listing_id"], fetch_seller_listings=fetch_seller_listings, seller_cache=cache
+            )
+        except (LoginRequiredError, MarketplaceConsentRequiredError) as exc:
+            # This worker's copy of the session isn't logged in. The listing
+            # stays unvisited for the sequential pass on `page`.
+            with lock:
+                fallback_reasons.append(f"{type(exc).__name__}: {str(exc).splitlines()[0]}")
+            stop.set()
+            return
+        except PlaywrightError as exc:
+            with lock:
+                tally.failed += 1
+                consecutive_failures += 1
+                completed += 1
+                if consecutive_failures >= MAX_CONSECUTIVE_DETAIL_FAILURES:
+                    logger.error(
+                        "%d listing pages in a row failed to load - stopping; the connection or Facebook is refusing "
+                        "pages",
+                        consecutive_failures,
+                    )
+                    fatal.append(exc)
+                    stop.set()
+                    return
+                results[i] = _failed_listing(item, _warn_failed_listing(item["listing_id"], exc))
+            return
+        with lock:
+            consecutive_failures = 0
+            completed += 1
+            tally.add(detail)
+            results[i] = _merge_detail(item, detail)
+            if verbose and (completed % 5 == 0 or completed == total):
+                logger.info("  visited %d/%d listings (id=%s)", completed, total, item["listing_id"])
+
+    def worker() -> None:
+        started = False
+        try:
+            with worker_context(state) as context:
+                worker_page = context.new_page()
+                started = True
+                try:
+                    while not stop.is_set():
+                        try:
+                            i = pending.get_nowait()
+                        except queue.Empty:
+                            return
+                        visit(worker_page, i)
+                        time.sleep(delay)
+                finally:
+                    worker_page.close()
+        except Exception as exc:
+            with lock:
+                if started:
+                    fatal.append(exc)
+                else:
+                    fallback_reasons.append(f"{type(exc).__name__}: {str(exc).splitlines()[0]}")
+            stop.set()
+
+    threads = [threading.Thread(target=worker, name=f"detail-worker-{n}") for n in range(min(workers, total))]
+    for thread in threads:
+        thread.start()
+    try:
+        for thread in threads:
+            thread.join()
+    except BaseException:
+        # e.g. Ctrl-C: let each worker finish the listing it's on and stop,
+        # instead of working through the whole queue before the run can end.
+        stop.set()
+        raise
+
+    if fatal:
+        raise fatal[0]
+    if fallback_reasons:
+        logger.warning(
+            "parallel detail workers couldn't use the login session (%s) - visiting the remaining listings one by one",
+            fallback_reasons[0],
+        )
+        _visit_one_by_one(
+            page,
+            listings,
+            [i for i in range(total) if results[i] is None],
+            results,
+            delay=delay,
+            verbose=verbose,
+            fetch_seller_listings=fetch_seller_listings,
+            cache=cache,
+            tally=tally,
+        )
+    _log_detail_summary(total, tally.page_only, tally.with_warnings, tally.with_disagreements, tally.failed, verbose)
+    return [r for r in results if r is not None]
+
+
+def visit_all_listings(
+    page: Page,
+    listings: list[Listing],
+    delay: float = 0.4,
+    verbose: bool = True,
+    fetch_seller_listings: bool = True,
+    *,
+    workers: int = 1,
+    worker_context: Callable[[StorageState], AbstractContextManager[BrowserContext]] | None = None,
+) -> list[Listing]:
+    """Visit each listing's own page and merge in fetch_detail()'s fields.
+    Search-result title/price/location win over detail-page values
+    (they're already reliable - see search_listings()); a listing with no title
+    (common - many listings just show a price, no headline) is backfilled
+    from the detail page's <title>, same spirit as AutoScout24Scraper's
+    seller-object backfill in its own visit_all_listings().
+
+    A listing whose page doesn't load (a browser/network error even after
+    goto()'s retry) is kept with its search-result fields only, the detail
+    fields set to None/[], and `detail_error` saying what went wrong; the
+    other listings are still visited. Only MAX_CONSECUTIVE_DETAIL_FAILURES
+    failures in a row stop the run, by raising the last one: that's a
+    connection that's down, or Facebook refusing pages, not one bad
+    listing. A redirect to login/consent always stops it straight away.
+
+    `workers` above 1 visits that many listings at once, each in its own
+    browser. `worker_context(storage_state)` must return a context manager
+    that yields a BrowserContext logged in with that storage state (default:
+    browser.detail_worker_context). Results stay in input order. The default
+    `workers=1` visits one listing at a time on `page`, see _visit_parallel()."""
+    total = len(listings)
+    if workers > 1 and total > 1:
+        if worker_context is None:
+            worker_context = browser.detail_worker_context
+        return _visit_parallel(
+            page,
+            listings,
+            delay=delay,
+            verbose=verbose,
+            fetch_seller_listings=fetch_seller_listings,
+            workers=workers,
+            worker_context=worker_context,
+        )
+
+    results: list[Listing | None] = [None] * total
+    tally = _DetailTally()
+    _visit_one_by_one(
+        page,
+        listings,
+        range(total),
+        results,
+        delay=delay,
+        verbose=verbose,
+        fetch_seller_listings=fetch_seller_listings,
+        cache=_SellerListingCache(),
+        tally=tally,
+    )
+    _log_detail_summary(total, tally.page_only, tally.with_warnings, tally.with_disagreements, tally.failed, verbose)
+    return [r for r in results if r is not None]
 
 
 PRIORITY_FIELDS = [
@@ -2015,6 +2305,7 @@ def scrape(
     max_scrolls: int = DEFAULT_MAX_SCROLLS,
     split_threshold: int | None = SPLIT_THRESHOLD,
     fetch_seller_listings: bool = True,
+    detail_workers: int = DEFAULT_DETAIL_WORKERS,
     verbose: bool = True,
     headless: bool = True,
     session: BrowserContext | None = None,
@@ -2083,6 +2374,16 @@ def scrape(
             The seller's name/photo/join date are extracted either way -
             this only gates the slower part. Set False to skip it and speed
             up detail visits.
+        detail_workers: How many listing pages to visit at once during the
+            detail phase (default DEFAULT_DETAIL_WORKERS: one per
+            hardware thread of this machine - see default_detail_workers()). Each worker
+            runs its own headless Chromium (roughly 200-300 MB) logged in
+            with a copy of the session, and makes its own requests to
+            Facebook - more is faster but heavier on memory and more likely
+            to be rate-limited. Images, video and fonts are not downloaded
+            by the workers. 1 visits one listing at a time on the main
+            browser, exactly as before. Must be at least 1 (ValueError
+            otherwise, before any browser starts).
         verbose: If True, print progress to stdout.
         headless: Whether to run the browser headless. Ignored if `session`
             is given.
@@ -2111,6 +2412,8 @@ def scrape(
     for lo_name, hi_name, lo, hi in (("min_price", "max_price", min_price, max_price),):
         if lo is not None and hi is not None and lo > hi:
             raise ValueError(f"{lo_name} ({lo}) cannot be greater than {hi_name} ({hi})")
+    if detail_workers < 1:
+        raise ValueError(f"detail_workers ({detail_workers}) must be at least 1")
     ignored = {
         name: value
         for name, value in (
@@ -2188,7 +2491,12 @@ def scrape(
                 if verbose:
                     logger.info("Visiting each of %d listings individually for full details ...", n)
                 found = visit_all_listings(
-                    page, found, delay=delay, verbose=verbose, fetch_seller_listings=fetch_seller_listings
+                    page,
+                    found,
+                    delay=delay,
+                    verbose=verbose,
+                    fetch_seller_listings=fetch_seller_listings,
+                    workers=detail_workers,
                 )
             return found, n
         except _USER_FIXABLE_ERRORS:

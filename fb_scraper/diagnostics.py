@@ -61,12 +61,17 @@ def new_debug_dir(label: str) -> Path:
     DEBUG_DIR.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-") or "error"
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    # mkdir() itself claims the name, so two parallel detail workers failing
+    # in the same second can't both pick the same folder.
     path = DEBUG_DIR / f"{stamp}_{slug}"
     suffix = 1
-    while path.exists():
-        suffix += 1
-        path = DEBUG_DIR / f"{stamp}_{slug}-{suffix}"
-    path.mkdir()
+    while True:
+        try:
+            path.mkdir()
+            break
+        except FileExistsError:
+            suffix += 1
+            path = DEBUG_DIR / f"{stamp}_{slug}-{suffix}"
     old = sorted(p for p in DEBUG_DIR.iterdir() if p.is_dir())[:-KEEP_DEBUG_DIRS]
     for p in old:
         shutil.rmtree(p, ignore_errors=True)

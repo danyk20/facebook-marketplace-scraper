@@ -25,9 +25,12 @@ for exactly where.
 import logging
 import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
-from playwright.sync_api import BrowserContext, Page, Playwright, Response, sync_playwright
+from playwright.sync_api import BrowserContext, Page, Playwright, Response, Route, StorageState, sync_playwright
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
@@ -143,6 +146,21 @@ USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
 )
+
+# Settings every browser context here shares - the logged-in profile
+# (FacebookSession) and the parallel detail workers (detail_worker_context).
+CONTEXT_OPTIONS: dict[str, Any] = {
+    "user_agent": USER_AGENT,
+    "viewport": {"width": 1400, "height": 1000},
+    "locale": "de-CH",
+    "timezone_id": "Europe/Zurich",
+}
+
+# Resource types a detail worker doesn't download. Image URLs are still read
+# from the listing's JSON and from the <img>/<image> attributes, which stay
+# set when the download is blocked, so no field is lost - only bandwidth is
+# saved.
+BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
 
 LOGIN_URL = "https://www.facebook.com/login/"
 
@@ -336,10 +354,7 @@ class FacebookSession:
         self.context = self._pw.chromium.launch_persistent_context(
             str(PROFILE_DIR),
             headless=self.headless,
-            user_agent=USER_AGENT,
-            viewport={"width": 1400, "height": 1000},
-            locale="de-CH",
-            timezone_id="Europe/Zurich",
+            **CONTEXT_OPTIONS,
         )
         page = self.context.new_page()
         logged_in = is_logged_in(page)
@@ -381,3 +396,36 @@ class FacebookSession:
             self.context.close()
         if self._pw:
             self._pw.stop()
+
+
+def _block_heavy_resources(route: Route) -> None:
+    """Route handler for detail workers: abort the downloads listed in
+    BLOCKED_RESOURCE_TYPES, let everything else through."""
+    if route.request.resource_type in BLOCKED_RESOURCE_TYPES:
+        route.abort()
+    else:
+        route.fallback()
+
+
+@contextmanager
+def detail_worker_context(storage_state: StorageState) -> Iterator[BrowserContext]:
+    """A headless browser context for one parallel detail worker, logged in
+    with `storage_state` (cookies and local storage, as returned by
+    BrowserContext.storage_state() on the main session).
+
+    Each worker needs its own Playwright driver and Chromium, because
+    Playwright's sync objects can't be shared between threads - so this must
+    be entered inside the worker thread, and only that thread may use the
+    context it yields. Images, media and fonts are not downloaded (see
+    _block_heavy_resources()). Everything is closed on exit."""
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(storage_state=storage_state, **CONTEXT_OPTIONS)
+            try:
+                context.route("**/*", _block_heavy_resources)
+                yield context
+            finally:
+                context.close()
+        finally:
+            browser.close()

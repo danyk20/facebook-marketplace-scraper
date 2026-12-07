@@ -6,6 +6,7 @@ from playwright.sync_api import Error as PlaywrightError
 from fb_scraper import __version__, cli, diagnostics
 from fb_scraper.browser import LoginFailedError
 from fb_scraper.scraper import (
+    DEFAULT_DETAIL_WORKERS,
     SPLIT_THRESHOLD,
     LocationNotRecognizedError,
     LoginRequiredError,
@@ -345,3 +346,19 @@ def test_main_has_no_year_or_mileage_flags(flag, capsys):
     with pytest.raises(SystemExit):
         cli.main(["--query", "x", flag, "2018"])
     assert "unrecognized arguments" in capsys.readouterr().err
+
+
+def test_main_passes_workers_through_to_scrape(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    captured = {}
+
+    def _fake_scrape(query, **kwargs):
+        captured.update(kwargs)
+        return _fake_result()
+
+    monkeypatch.setattr(cli, "scrape", _fake_scrape)
+    cli.main(["--query", "Tesla Model S", "--workers", "2"])
+    assert captured["detail_workers"] == 2
+
+    cli.main(["--query", "Tesla Model S"])
+    assert captured["detail_workers"] == DEFAULT_DETAIL_WORKERS

@@ -57,6 +57,17 @@ seller info (name, photo, join date, and — unless `--no-seller-listings` —
 their other current listings). Results are sorted by price ascending and
 de-duplicated by listing id.
 
+**Speed**: visiting the listing pages is most of a run's time, so the
+detail phase runs `--workers` listing pages at once (default: one per CPU thread of the machine; `1` visits
+them one by one, as before). Each worker is its own headless Chromium,
+logged in with a copy of your session and using roughly 200–300 MB, so more
+workers are faster but heavier, and more parallel requests make Facebook
+more likely to rate-limit. Workers don't download images, video or fonts
+(the image URLs are still read from the page data, so no field is lost).
+Results come out in the same order and with the same fields. The seller's
+"other listings" dialog is also read once per seller and reused for their
+other listings in the same run, instead of once per listing.
+
 **Getting every listing**: Facebook's sort option changes *which* listings a
 search returns, not just their order. Sorting by price returned only 2 of 64
 "Tesla Model X" listings, and Facebook's default sort returned 39. So the
@@ -253,7 +264,8 @@ directory. If you see `LoginRequiredError`, re-run with credentials or
 | `--no-price-split` | Don't re-search big result sets (200+) in smaller price ranges (faster, fewer listings) |
 | `--headed` | Show the browser (for first login or the consent screen) |
 | `--email` / `--password` | Facebook login, or `FB_EMAIL`/`FB_PASSWORD` env vars |
-| `--delay` | Seconds between detail-page visits (default `0.4`) |
+| `--delay` | Seconds between detail-page visits, per worker (default `0.4`) |
+| `--workers` | Listing pages visited in parallel during the detail phase (default: one per CPU thread); `1` = one by one. See [How it works](#how-it-works) |
 | `--price-from` / `--price-to` | Filter by price, inclusive |
 | `--condition` | Comma-separated: `new`, `used_like_new`, `used_good`, `used_fair` |
 | `--version` | Print the installed version and exit |
@@ -285,7 +297,9 @@ result.to_csv("tesla_model_s.csv")  # optional — scrape() itself writes nothin
 result.to_json("tesla_model_s.json")
 ```
 
-`scrape()` raises `ValueError` for bad input (before opening a browser),
+`scrape()` takes `detail_workers` (default: one per CPU thread of the machine, `fb_scraper.scraper.default_detail_workers()`, the same as `--workers`): how
+many listing pages to visit at once. It must be at least 1; `1` visits them
+one by one. `scrape()` raises `ValueError` for bad input (before opening a browser),
 `LoginRequiredError` if not logged in, `MarketplaceConsentRequiredError` if
 the consent screen hasn't been cleared, and `LoginFailedError` if
 credentials didn't work (wrong password, or a 2FA challenge needing a human).
