@@ -69,6 +69,18 @@ def test_goto_retries_a_timeout_and_saves_what_the_page_showed(mock_page, debug_
     hang forever (page.content() waits for the navigation)."""
     monkeypatch.setattr(diagnostics, "_READ_TIMEOUT_MS", 500)
     mock_page.set_default_navigation_timeout(500)
+    save_page_snapshot = diagnostics.save_page_snapshot
+
+    def snapshot_then_allow_a_slow_retry(page, label):
+        # Only the first load is meant to time out. With 500 ms for the
+        # retry too, a busy machine (the full suite, parallel workers) made
+        # the retry time out as well now and then.
+        try:
+            return save_page_snapshot(page, label)
+        finally:
+            page.set_default_navigation_timeout(30_000)
+
+    monkeypatch.setattr(diagnostics, "save_page_snapshot", snapshot_then_allow_a_slow_retry)
     seen = fail_first(mock_page, "**/marketplace/item/**", error=None)
     response = goto(mock_page, ITEM_URL)
     assert response is not None and response.ok

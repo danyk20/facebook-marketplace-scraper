@@ -63,6 +63,16 @@ _TRANSIENT_NET_ERRORS = (
 # for the network to settle again after a change.
 GOTO_RETRY_DELAY_S = 5.0
 
+# How long to let a page settle before reading it: the Marketplace page
+# is_logged_in() checks, the login page before filling it in, and the page
+# after each login step (clicking "continue as", submitting the form).
+LOGGED_IN_CHECK_SETTLE_MS = 2000
+LOGIN_FORM_SETTLE_MS = 1500
+LOGIN_STEP_SETTLE_MS = 2000
+# The pause after dismissing the cookie banner or the login nag - see
+# dismiss_overlays().
+OVERLAY_DISMISS_SETTLE_MS = 300
+
 
 def is_transient_load_error(exc: BaseException) -> bool:
     """Is `exc` a page load that failed for a reason worth one more try: a
@@ -182,7 +192,7 @@ def dismiss_overlays(page: Page) -> None:
             btn = page.get_by_text(label, exact=False).first
             if btn.is_visible(timeout=800):
                 btn.click(timeout=800)
-                page.wait_for_timeout(300)
+                page.wait_for_timeout(OVERLAY_DISMISS_SETTLE_MS)
         except Exception:
             pass
     for label in ["Schließen", "Close"]:
@@ -190,7 +200,7 @@ def dismiss_overlays(page: Page) -> None:
             btn = page.locator(f'div[aria-label="{label}"]').first
             if btn.is_visible(timeout=800):
                 btn.click(timeout=800)
-                page.wait_for_timeout(300)
+                page.wait_for_timeout(OVERLAY_DISMISS_SETTLE_MS)
         except Exception:
             pass
 
@@ -204,7 +214,7 @@ def is_logged_in(page: Page) -> bool:
     detectable way (confirmed false-positiving "logged in" on a fresh,
     never-logged-in profile without this check)."""
     goto(page, "https://www.facebook.com/marketplace/")
-    page.wait_for_timeout(2000)
+    page.wait_for_timeout(LOGGED_IN_CHECK_SETTLE_MS)
     if "login" in page.url or "checkpoint" in page.url:
         return False
     if page.locator('input[name="email"]').count() > 0:
@@ -259,7 +269,7 @@ def login_with_credentials(page: Page, email: str, password: str, timeout_ms: in
     detectable "Log In" link), so callers should attempt login whenever they
     have credentials rather than trusting that heuristic to gate it."""
     goto(page, LOGIN_URL)
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(LOGIN_FORM_SETTLE_MS)
     dismiss_overlays(page)
 
     email_field = page.locator('input[name="email"]').first
@@ -286,7 +296,7 @@ def login_with_credentials(page: Page, email: str, password: str, timeout_ms: in
         except Exception as exc:
             raise LoginFailedError(f"Could not click through the remembered-account screen: {exc}") from None
         if clicked_continue:
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(LOGIN_STEP_SETTLE_MS)
             # Continuing as a remembered account sometimes still asks to
             # confirm the password before actually logging in.
             password_field = page.locator('input[name="pass"]').first
@@ -316,7 +326,7 @@ def login_with_credentials(page: Page, email: str, password: str, timeout_ms: in
         page.wait_for_load_state("networkidle", timeout=15000)
     except Exception:
         pass  # best-effort; the fixed wait below is the real fallback
-    page.wait_for_timeout(2000)
+    page.wait_for_timeout(LOGIN_STEP_SETTLE_MS)
 
     # Confirmed by testing: repeated automated logins from the same
     # environment can make Facebook demand extra verification on a

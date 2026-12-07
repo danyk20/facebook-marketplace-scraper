@@ -626,7 +626,7 @@ def test_search_listings_raises_when_facebook_doesnt_recognise_the_location(mock
 
 @pytest.fixture
 def short_ui_timeout(monkeypatch):
-    monkeypatch.setattr(scraper, "_UI_TIMEOUT_MS", 1500)
+    monkeypatch.setattr(scraper, "_UI_TIMEOUT_MS", 1000)
 
 
 def test_lookup_city_retries_when_the_dialog_doesnt_open(mock_context_factory, short_ui_timeout, debug_dir, caplog):
