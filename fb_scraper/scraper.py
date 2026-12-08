@@ -2104,7 +2104,8 @@ def _visit_parallel(
                         except queue.Empty:
                             return
                         visit(worker_page, i)
-                        time.sleep(delay)
+                        if not stop.is_set() and not pending.empty():
+                            time.sleep(delay)
                 finally:
                     worker_page.close()
         except Exception as exc:
@@ -2156,7 +2157,7 @@ def visit_all_listings(
     verbose: bool = True,
     fetch_seller_listings: bool = True,
     *,
-    workers: int = 1,
+    workers: int = DEFAULT_DETAIL_WORKERS,
     worker_context: Callable[[StorageState], AbstractContextManager[BrowserContext]] | None = None,
 ) -> list[Listing]:
     """Visit each listing's own page and merge in fetch_detail()'s fields.
@@ -2178,7 +2179,12 @@ def visit_all_listings(
     browser. `worker_context(storage_state)` must return a context manager
     that yields a BrowserContext logged in with that storage state (default:
     browser.detail_worker_context). Results stay in input order. The default
-    `workers=1` visits one listing at a time on `page`, see _visit_parallel()."""
+    is DEFAULT_DETAIL_WORKERS, one per hardware thread (see
+    default_detail_workers()), as in scrape(). `workers=1` visits one listing
+    at a time on `page`, see _visit_parallel(). A single listing is always
+    visited on `page`. `workers` below 1 raises ValueError."""
+    if workers < 1:
+        raise ValueError(f"workers ({workers}) must be at least 1")
     total = len(listings)
     if workers > 1 and total > 1:
         if worker_context is None:

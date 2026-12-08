@@ -127,7 +127,7 @@ def test_fetch_detail_retries_a_failed_page_load(mock_page):
 
 def test_visit_all_listings_keeps_going_past_a_listing_that_wont_load(mock_page):
     mock_page.route("**/marketplace/item/222/**", lambda route: route.abort("connectionreset"))
-    visited = visit_all_listings(mock_page, listings("111", "222", "333"), delay=0, verbose=False)
+    visited = visit_all_listings(mock_page, listings("111", "222", "333"), delay=0, verbose=False, workers=1)
 
     assert [v["listing_id"] for v in visited] == ["111", "222", "333"]
     assert visited[0]["condition"] == "Neu" and "detail_error" not in visited[0]
@@ -143,19 +143,19 @@ def test_visit_all_listings_stops_after_too_many_failures_in_a_row(mock_page, mo
     monkeypatch.setattr(scraper, "MAX_CONSECUTIVE_DETAIL_FAILURES", 2)
     mock_page.route("**/marketplace/item/**", lambda route: route.abort("connectionreset"))
     with pytest.raises(PlaywrightError, match="ERR_CONNECTION_RESET"):
-        visit_all_listings(mock_page, listings("111", "222", "333"), delay=0, verbose=False)
+        visit_all_listings(mock_page, listings("111", "222", "333"), delay=0, verbose=False, workers=1)
 
 
 def test_visit_all_listings_failures_count_only_in_a_row(mock_page, monkeypatch):
     monkeypatch.setattr(scraper, "MAX_CONSECUTIVE_DETAIL_FAILURES", 2)
     for broken in ("111", "333"):
         mock_page.route(f"**/marketplace/item/{broken}/**", lambda route: route.abort("connectionreset"))
-    visited = visit_all_listings(mock_page, listings("111", "222", "333"), delay=0, verbose=False)
+    visited = visit_all_listings(mock_page, listings("111", "222", "333"), delay=0, verbose=False, workers=1)
     assert [("detail_error" in v) for v in visited] == [True, False, True]
 
 
 def test_visit_all_listings_still_stops_on_a_login_wall(mock_context_factory):
     page = mock_context_factory(login_wall=True).new_page()
     with pytest.raises(LoginRequiredError):
-        visit_all_listings(page, listings("111", "222"), delay=0, verbose=False)
+        visit_all_listings(page, listings("111", "222"), delay=0, verbose=False, workers=1)
     page.close()

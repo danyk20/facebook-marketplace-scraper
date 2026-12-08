@@ -10,6 +10,7 @@ session - without touching facebook.com. The main session is a mock too.
 import inspect
 import os
 from contextlib import contextmanager
+from unittest.mock import MagicMock
 
 import pytest
 from playwright.sync_api import Error as PlaywrightError
@@ -102,7 +103,7 @@ def test_parallel_visit_matches_sequential_in_input_order(mock_context_factory, 
     items = listings(*ALL_IDS)
 
     page = mock_context_factory(detail_html_map=detail_map).new_page()
-    sequential = visit_all_listings(page, items, delay=0, verbose=False)
+    sequential = visit_all_listings(page, items, delay=0, verbose=False, workers=1)
     page.close()
 
     page = mock_context_factory(detail_html_map=detail_map).new_page()
@@ -135,7 +136,7 @@ def test_seller_dialog_is_opened_once_per_seller(mock_context_factory, monkeypat
 
     monkeypatch.setattr(scraper, "_fetch_seller_listing_ids", counting_fetch)
     page = mock_context_factory(detail_html_map=detail_map).new_page()
-    visited = visit_all_listings(page, listings("111", "112", "113", "114"), delay=0, verbose=False)
+    visited = visit_all_listings(page, listings("111", "112", "113", "114"), delay=0, verbose=False, workers=1)
     page.close()
 
     assert calls == ["Jane Seller"]
@@ -158,7 +159,7 @@ def test_empty_seller_dialog_is_tried_again_for_the_next_listing(mock_context_fa
 
     monkeypatch.setattr(scraper, "_fetch_seller_listing_ids", counting_fetch)
     page = mock_context_factory(detail_html_map=detail_map).new_page()
-    visit_all_listings(page, listings("111", "112"), delay=0, verbose=False)
+    visit_all_listings(page, listings("111", "112"), delay=0, verbose=False, workers=1)
     page.close()
 
     assert calls == ["Jane Seller", "Jane Seller"]
@@ -196,7 +197,7 @@ def test_workers_without_login_fall_back_to_the_main_page(mock_context_factory, 
     detail_map = mixed_detail_map()
     items = listings(*ALL_IDS)
     page = mock_context_factory(detail_html_map=detail_map).new_page()
-    sequential = visit_all_listings(page, items, delay=0, verbose=False)
+    sequential = visit_all_listings(page, items, delay=0, verbose=False, workers=1)
     page.close()
 
     page = mock_context_factory(detail_html_map=detail_map).new_page()
@@ -229,7 +230,7 @@ def test_workers_that_wont_start_fall_back_to_the_main_page(mock_context_factory
     detail_map = mixed_detail_map()
     items = listings(*ALL_IDS)
     page = mock_context_factory(detail_html_map=detail_map).new_page()
-    sequential = visit_all_listings(page, items, delay=0, verbose=False)
+    sequential = visit_all_listings(page, items, delay=0, verbose=False, workers=1)
     page.close()
 
     page = mock_context_factory(detail_html_map=detail_map).new_page()
@@ -256,6 +257,38 @@ def test_scrape_rejects_fewer_than_one_detail_worker_before_touching_the_browser
 def test_scrape_defaults_to_one_detail_worker_per_cpu_thread():
     assert DEFAULT_DETAIL_WORKERS == max(1, os.process_cpu_count() or 1)
     assert inspect.signature(scrape).parameters["detail_workers"].default == DEFAULT_DETAIL_WORKERS
+
+
+def test_visit_all_listings_defaults_to_one_worker_per_cpu_thread():
+    assert inspect.signature(visit_all_listings).parameters["workers"].default == DEFAULT_DETAIL_WORKERS
+
+
+@pytest.mark.parametrize("workers", [0, -2])
+def test_visit_all_listings_rejects_fewer_than_one_worker(workers):
+    page = MagicMock()
+    with pytest.raises(ValueError, match="workers"):
+        visit_all_listings(page, listings("111"), delay=0, verbose=False, workers=workers)
+    page.new_page.assert_not_called()
+
+
+def test_visit_all_listings_uses_workers_by_default(mock_context_factory, mock_worker_context_factory, monkeypatch):
+    if DEFAULT_DETAIL_WORKERS < 2:
+        pytest.skip("needs more than one CPU thread for the default to run in parallel")
+    detail_map = mixed_detail_map()
+    started = []
+    make_worker = mock_worker_context_factory(detail_html_map=detail_map)
+
+    def recording_worker_context(storage_state):
+        started.append(storage_state)
+        return make_worker(storage_state)
+
+    monkeypatch.setattr(browser, "detail_worker_context", recording_worker_context)
+    page = mock_context_factory(detail_html_map=detail_map).new_page()
+    visited = visit_all_listings(page, listings(*ALL_IDS), delay=0, verbose=False)
+    page.close()
+
+    assert len(started) == min(DEFAULT_DETAIL_WORKERS, len(ALL_IDS))  # one browser per worker thread
+    assert [v["listing_id"] for v in visited] == list(ALL_IDS)
 
 
 @pytest.mark.parametrize(("cpus", "expected"), [(8, 8), (1, 1), (None, 1)])

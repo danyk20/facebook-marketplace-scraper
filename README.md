@@ -299,7 +299,8 @@ result.to_json("tesla_model_s.json")
 
 `scrape()` takes `detail_workers` (default: one per CPU thread of the machine, `fb_scraper.scraper.default_detail_workers()`, the same as `--workers`): how
 many listing pages to visit at once. It must be at least 1; `1` visits them
-one by one. `scrape()` raises `ValueError` for bad input (before opening a browser),
+one by one. `visit_all_listings()` defaults `workers` the same way (one per CPU thread).
+`scrape()` raises `ValueError` for bad input (before opening a browser),
 `LoginRequiredError` if not logged in, `MarketplaceConsentRequiredError` if
 the consent screen hasn't been cleared, and `LoginFailedError` if
 credentials didn't work (wrong password, or a 2FA challenge needing a human).

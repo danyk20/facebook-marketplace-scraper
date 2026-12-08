@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `visit_all_listings()` now defaults `workers` to one per CPU thread (like
+  `scrape()`), rejects `workers < 1`, and its parallel workers no longer wait
+  `delay` after their last listing.
+
 ## [0.5.0] - 2026-12-07
 
 ### Changed

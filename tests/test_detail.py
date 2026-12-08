@@ -153,7 +153,7 @@ def test_visit_all_listings_backfills_missing_title(mock_context_factory):
             "image_url": None,
         }
     ]
-    visited = visit_all_listings(page, listings, delay=0, verbose=False)
+    visited = visit_all_listings(page, listings, delay=0, verbose=False, workers=1)
     page.close()
 
     assert visited[0]["title"] == "Cool Item 111"  # backfilled from the detail page's <title>
@@ -173,7 +173,7 @@ def test_visit_all_listings_keeps_tile_title_over_detail_title(mock_context_fact
             "image_url": None,
         }
     ]
-    visited = visit_all_listings(page, listings, delay=0, verbose=False)
+    visited = visit_all_listings(page, listings, delay=0, verbose=False, workers=1)
     page.close()
 
     assert visited[0]["title"] == "Tile Title Wins"
@@ -184,7 +184,7 @@ def test_visit_all_listings_handles_condition_variants(mock_context_factory):
     context = mock_context_factory(detail_html_map=detail_map)
     page = context.new_page()
     listings = [{"listing_id": "111", "title": "T", "price": "1 CHF", "location": None, "url": "x", "image_url": None}]
-    visited = visit_all_listings(page, listings, delay=0, verbose=False)
+    visited = visit_all_listings(page, listings, delay=0, verbose=False, workers=1)
     page.close()
     assert visited[0]["condition"] == "Gebraucht – guter Zustand"
 
@@ -239,7 +239,7 @@ def test_visit_all_listings_merges_rental_fields(mock_context_factory):
     listings = [
         {"listing_id": "111", "title": "T", "price": "450 CHF", "location": None, "url": "x", "image_url": None}
     ]
-    visited = visit_all_listings(page, listings, delay=0, verbose=False)
+    visited = visit_all_listings(page, listings, delay=0, verbose=False, workers=1)
     page.close()
 
     assert visited[0]["is_rental"] is True
@@ -449,7 +449,7 @@ def test_visit_all_listings_merges_seller_fields(mock_context_factory):
     context = mock_context_factory(detail_html_map={"111": html})
     page = context.new_page()
     listings = [{"listing_id": "111", "title": "T", "price": "1 CHF", "location": None, "url": "x", "image_url": None}]
-    visited = visit_all_listings(page, listings, delay=0, verbose=False)
+    visited = visit_all_listings(page, listings, delay=0, verbose=False, workers=1)
     page.close()
 
     assert visited[0]["seller_name"] == "Jane Seller"
@@ -755,7 +755,7 @@ def test_visit_all_listings_summarizes_fallbacks_and_warnings(mock_context_facto
         for lid in ("111", "222")
     ]
     with caplog.at_level("INFO", logger="fb_scraper.scraper"):
-        visited = visit_all_listings(page, listings, delay=0, verbose=True, fetch_seller_listings=False)
+        visited = visit_all_listings(page, listings, delay=0, verbose=True, fetch_seller_listings=False, workers=1)
     page.close()
 
     assert "details: 1/2 listings read from Facebook's page data" in caplog.text
